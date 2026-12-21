@@ -69,7 +69,7 @@ class Walkie extends AudioWorkletProcessor {
     const inp = inputs[0] && inputs[0][0];
     if (inp) {
       for (let i = 0; i < inp.length; i++) {
-        const v = Math.max(-1, Math.min(1, inp[i] * 1.5));
+        const v = Math.max(-1, Math.min(1, inp[i] * 3));   // fixed boost (phone auto-gain is off)
         this.buf[this.n++] = Math.round(v * 127) + 128;
         if (this.n === ${CHUNK}) { this.port.postMessage({ mic: this.buf.slice(0) }); this.n = 0; }
       }
@@ -90,15 +90,34 @@ registerProcessor("walkie", Walkie);`;
 
 function peak(u8) { let m = 0; for (const v of u8) { const d = Math.abs(v - 128); if (d > m) m = d; } return m / 128; }
 
+// Echo cancelling off + mic only open while the talk button is held: otherwise Android treats the
+// page like a phone call and plays sound through the quiet earpiece instead of the loudspeaker.
+// (No echo problem: the speaker is muted while talking.)
+const MIC_SETTINGS = { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } };
+let micSource = null, micToken = 0;
+
+async function micOn() {
+  const token = ++micToken;
+  const s = await navigator.mediaDevices.getUserMedia(MIC_SETTINGS);
+  if (token !== micToken || !talking) { s.getTracks().forEach((t) => t.stop()); return; }  // released already
+  stream = s;
+  micSource = ctx.createMediaStreamSource(stream);
+  micSource.connect(node);
+}
+
+function micOff() {
+  micToken++;
+  if (micSource) { micSource.disconnect(); micSource = null; }
+  if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+}
+
 async function startAudio() {
-  ctx = new AudioContext({ sampleRate: 8000, latencyHint: "interactive" });
+  ctx = new AudioContext({ sampleRate: 8000, latencyHint: "playback" });
   const url = URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" }));
   await ctx.audioWorklet.addModule(url);
-  stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
-  });
+  // ask for microphone permission once now, so the first press of the talk button isn't delayed
+  (await navigator.mediaDevices.getUserMedia(MIC_SETTINGS)).getTracks().forEach((t) => t.stop());
   node = new AudioWorkletNode(ctx, "walkie", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
-  ctx.createMediaStreamSource(stream).connect(node);
   node.connect(ctx.destination);
   node.port.onmessage = (e) => {
     if (!e.data.mic) return;
@@ -171,7 +190,12 @@ function onDisconnect() {
 function talk(on) {
   if (on && (!micChar || ptt.disabled)) return;
   talking = on;
-  if (!on) sendQueue = [];
+  if (on) {
+    micOn().catch((err) => setStatus("Microphone: " + err.message, "bad"));
+  } else {
+    micOff();
+    sendQueue = [];
+  }
   if (node) node.port.postMessage({ mute: on });      // half duplex: no speaker while talking (avoids echo)
   ptt.classList.toggle("talking", on);
   ptt.textContent = on ? "TALKING..." : "Hold to talk";
