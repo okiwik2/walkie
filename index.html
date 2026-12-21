@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<meta name="theme-color" content="#0d1117">
+<title>Walkie phone</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #0d1117; color: #e6edf3;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { display: flex; flex-direction: column; height: 100%; padding: 20px; gap: 16px; max-width: 520px; margin: auto; }
+  h1 { font-size: 20px; margin: 0; }
+  .status { font-size: 15px; color: #8b949e; min-height: 22px; }
+  .status.ok { color: #3fb950; }
+  .status.bad { color: #f85149; }
+  .meter { display: grid; grid-template-columns: 44px 1fr; align-items: center; gap: 10px; font-size: 13px; color: #8b949e; }
+  .bar { height: 12px; background: #161b22; border-radius: 6px; overflow: hidden; }
+  .bar > div { height: 100%; width: 0; border-radius: 6px; transition: width 60ms linear; }
+  #inBar { background: #3fb950; }
+  #micBar { background: #2f81f7; }
+  button { font: inherit; border: 0; border-radius: 14px; color: #fff; cursor: pointer; touch-action: none; user-select: none; }
+  #connect { background: #2f81f7; padding: 16px; font-size: 17px; font-weight: 600; }
+  #ptt { flex: 1; min-height: 220px; background: #21262d; font-size: 26px; font-weight: 700; letter-spacing: 0.5px; }
+  #ptt.ready { background: #1f6feb; }
+  #ptt.talking { background: #da3633; }
+  #ptt:disabled { color: #6e7681; }
+  .hint { font-size: 13px; color: #6e7681; line-height: 1.5; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Walkie phone</h1>
+  <div class="status" id="status">Not connected</div>
+  <button id="connect">Connect to Walkie-1</button>
+  <div class="meter"><span>IN</span><div class="bar"><div id="inBar"></div></div></div>
+  <div class="meter"><span>MIC</span><div class="bar"><div id="micBar"></div></div></div>
+  <button id="ptt" disabled>Hold to talk</button>
+  <p class="hint">Your phone becomes the ESP32's microphone and speaker over Bluetooth. Keep this page open
+    and the screen on. Android: use Chrome. iPhone: use the free Bluefy browser.</p>
+</main>
+
+<script>
+const SVC = "8b5c0001-5d3a-4f7e-9a3e-1c2b3a4d5e6f";
+const MIC = "8b5c0002-5d3a-4f7e-9a3e-1c2b3a4d5e6f";
+const SPK = "8b5c0003-5d3a-4f7e-9a3e-1c2b3a4d5e6f";
+const CHUNK = 128;   // bytes per Bluetooth write (8 kHz, 8-bit -> 16 ms)
+
+const $ = (id) => document.getElementById(id);
+const statusEl = $("status"), connectBtn = $("connect"), ptt = $("ptt");
+let device = null, micChar = null, ctx = null, node = null, stream = null, wakeLock = null;
+let talking = false, sendQueue = [], pumping = false, inLevel = 0, micLevel = 0;
+
+function setStatus(text, kind) { statusEl.textContent = text; statusEl.className = "status " + (kind || ""); }
+
+// Audio runs at 8 kHz so no resampling is needed on either side.
+const WORKLET = `
+class Walkie extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.buf = new Uint8Array(${CHUNK}); this.n = 0;
+    this.q = []; this.cur = null; this.pos = 0; this.primed = false; this.muted = false;
+    this.port.onmessage = (e) => {
+      if (e.data.play) { this.q.push(e.data.play); if (this.q.length > 60) this.q.splice(0, this.q.length - 12); }
+      if ("mute" in e.data) this.muted = e.data.mute;
+    };
+  }
+  process(inputs, outputs) {
+    const inp = inputs[0] && inputs[0][0];
+    if (inp) {
+      for (let i = 0; i < inp.length; i++) {
+        const v = Math.max(-1, Math.min(1, inp[i] * 1.5));
+        this.buf[this.n++] = Math.round(v * 127) + 128;
+        if (this.n === ${CHUNK}) { this.port.postMessage({ mic: this.buf.slice(0) }); this.n = 0; }
+      }
+    }
+    const out = outputs[0][0];
+    if (!this.primed && this.q.length >= 4) this.primed = true;   // ~100 ms cushion against Bluetooth jitter
+    for (let i = 0; i < out.length; i++) {
+      if (this.primed && (!this.cur || this.pos >= this.cur.length)) {
+        this.cur = this.q.shift() || null; this.pos = 0;
+        if (!this.cur) this.primed = false;
+      }
+      out[i] = (this.primed && this.cur && !this.muted) ? (this.cur[this.pos++] - 128) / 128 : 0;
+    }
+    return true;
+  }
+}
+registerProcessor("walkie", Walkie);`;
+
+function peak(u8) { let m = 0; for (const v of u8) { const d = Math.abs(v - 128); if (d > m) m = d; } return m / 128; }
+
+async function startAudio() {
+  ctx = new AudioContext({ sampleRate: 8000, latencyHint: "interactive" });
+  const url = URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" }));
+  await ctx.audioWorklet.addModule(url);
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+  });
+  node = new AudioWorkletNode(ctx, "walkie", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+  ctx.createMediaStreamSource(stream).connect(node);
+  node.connect(ctx.destination);
+  node.port.onmessage = (e) => {
+    if (!e.data.mic) return;
+    micLevel = Math.max(micLevel * 0.8, peak(e.data.mic));
+    if (talking && micChar) {
+      sendQueue.push(e.data.mic);
+      if (sendQueue.length > 20) sendQueue.splice(0, sendQueue.length - 4);  // don't build up delay
+      pump();
+    }
+  };
+}
+
+async function pump() {
+  if (pumping) return;
+  pumping = true;
+  try {
+    while (sendQueue.length && micChar) {
+      await micChar.writeValueWithoutResponse(sendQueue.shift());
+    }
+  } catch (err) {
+    setStatus("Send error: " + err.message, "bad");
+  }
+  pumping = false;
+}
+
+async function connect() {
+  if (!navigator.bluetooth) {
+    setStatus("This browser has no Bluetooth: use Chrome on Android (or Bluefy on iPhone)", "bad");
+    return;
+  }
+  try {
+    connectBtn.disabled = true;
+    setStatus("Choose Walkie-1 in the list...");
+    device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: "Walkie" }], optionalServices: [SVC] });
+    device.addEventListener("gattserverdisconnected", onDisconnect);
+    setStatus("Connecting to " + device.name + "...");
+    if (!ctx) await startAudio();
+    await ctx.resume();
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SVC);
+    micChar = await svc.getCharacteristic(MIC);
+    const spk = await svc.getCharacteristic(SPK);
+    spk.addEventListener("characteristicvaluechanged", (e) => {
+      const v = new Uint8Array(e.target.value.buffer.slice(0));
+      inLevel = Math.max(inLevel, peak(v));
+      node.port.postMessage({ play: v });
+    });
+    await spk.startNotifications();
+    try { wakeLock = await navigator.wakeLock.request("screen"); } catch (_) {}
+    setStatus("Connected to " + device.name, "ok");
+    connectBtn.textContent = "Connected";
+    ptt.disabled = false;
+    ptt.classList.add("ready");
+  } catch (err) {
+    setStatus(err.message || String(err), "bad");
+    connectBtn.disabled = false;
+  }
+}
+
+function onDisconnect() {
+  micChar = null;
+  talk(false);
+  ptt.disabled = true;
+  ptt.classList.remove("ready");
+  connectBtn.disabled = false;
+  connectBtn.textContent = "Reconnect to Walkie-1";
+  setStatus("Disconnected", "bad");
+}
+
+function talk(on) {
+  if (on && (!micChar || ptt.disabled)) return;
+  talking = on;
+  if (!on) sendQueue = [];
+  if (node) node.port.postMessage({ mute: on });      // half duplex: no speaker while talking (avoids echo)
+  ptt.classList.toggle("talking", on);
+  ptt.textContent = on ? "TALKING..." : "Hold to talk";
+  if (on && navigator.vibrate) navigator.vibrate(30);
+}
+
+connectBtn.addEventListener("click", connect);
+ptt.addEventListener("pointerdown", (e) => { e.preventDefault(); ptt.setPointerCapture(e.pointerId); talk(true); });
+ptt.addEventListener("pointerup", () => talk(false));
+ptt.addEventListener("pointercancel", () => talk(false));
+ptt.addEventListener("contextmenu", (e) => e.preventDefault());
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState === "visible" && micChar && !wakeLock) {
+    try { wakeLock = await navigator.wakeLock.request("screen"); } catch (_) {}
+  }
+});
+
+(function meters() {
+  $("inBar").style.width = Math.min(100, inLevel * 140) + "%";
+  $("micBar").style.width = Math.min(100, (talking ? micLevel : micLevel * 0.4) * 140) + "%";
+  inLevel *= 0.85; micLevel *= 0.9;
+  requestAnimationFrame(meters);
+})();
+</script>
+</body>
+</html>
